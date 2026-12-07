@@ -17,6 +17,8 @@ import { AddressesModule } from './addresses/addresses.module.js';
 import { CouponModule } from './coupon/coupon.module.js';
 import { ExchangeRatesModule } from './exchange-rates/exchange-rates.module.js';
 import { ScheduleModule } from '@nestjs/schedule';
+import { DashboardEventsModule } from './dashboard-events/dashboard-events.module.js';
+import { DashboardModule } from './dashboard/dashboard.module.js';
 
 @Module({
   imports: [ ConfigModule.forRoot({
@@ -24,6 +26,21 @@ import { ScheduleModule } from '@nestjs/schedule';
     }), ScheduleModule.forRoot(),
     PrismaModule, 
     AuthModule, 
-    UsersModule, EmailModule, ProductsModule, CategoriesModule, CloudinaryModule, CartModule, WishlistModule, OrdersModule, PaymentsModule, ReviewsModule, AddressesModule, CouponModule, ExchangeRatesModule],
+    UsersModule, 
+    EmailModule, 
+    ProductsModule,
+    CategoriesModule, 
+    CloudinaryModule, 
+    CartModule, 
+    WishlistModule, 
+    OrdersModule, 
+    PaymentsModule, 
+    ReviewsModule, 
+    AddressesModule, 
+    CouponModule, 
+    ExchangeRatesModule, 
+    DashboardEventsModule, 
+    DashboardModule
+  ],
 })
 export class AppModule {}

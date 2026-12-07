@@ -10,9 +10,10 @@ export class PrismaService extends PrismaClient
       constructor() {
             // TEMPORARY DIAGNOSTIC
             const connectionString = process.env.DATABASE_URL;
+            
 
             if (!connectionString) {
-            throw new Error('DATABASE_URL is not loaded.');
+                throw new Error('DATABASE_URL is not loaded.');
             }
 
             const dbUrl = new URL(connectionString);
@@ -21,6 +22,12 @@ export class PrismaService extends PrismaClient
             if (!dbUrl.port || !Number.isInteger(port) || port <= 0) {
                 throw new Error('Invalid or missing PostgreSQL port in DATABASE_URL.');
             }
+            console.log({
+                databaseUrlExists: Boolean(connectionString),
+                hostname: dbUrl.hostname,
+                portString: dbUrl.port,
+                portNumber: port,
+            });
 
             console.log('Database connection properties:', {
                 host: dbUrl.hostname,

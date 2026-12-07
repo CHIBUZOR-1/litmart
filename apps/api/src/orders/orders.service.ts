@@ -2,12 +2,14 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { ConfigService } from '@nestjs/config';
-import { Currency } from '../generated/prisma/enums.js';
+import { Currency, PaymentProvider } from '../generated/prisma/enums.js';
 import { ExchangeRatesService } from '../exchange-rates/exchange-rates.service.js';
 import { CouponService } from '../coupon/coupon.service.js';
 import { Prisma } from '../generated/prisma/client.js';
 import { CreateOrderDto } from './dto/createOrder.dto.js';
 import { Cron, CronExpression } from '@nestjs/schedule';
+import { StockDeductionError } from './errors/stock-deduction.error.js';
+import { DashboardEventsService } from '../dashboard-events/dashboard-events.service.js';
 
 @Injectable()
 export class OrdersService {
@@ -16,8 +18,25 @@ export class OrdersService {
         private readonly configService: ConfigService, 
         private readonly exchangeRatesService: ExchangeRatesService, 
         private readonly couponService: CouponService,
+        private readonly dashboardEventsService: DashboardEventsService,
     ) {}
 
+
+    private getProviderCurrency(provider: PaymentProvider): Currency {
+        switch (provider) {
+            case PaymentProvider.PAYSTACK:
+            case PaymentProvider.FLUTTERWAVE:
+                return Currency.NGN;
+
+            case PaymentProvider.PAYPAL:
+                return Currency.USD;
+
+            default:
+                throw new BadRequestException(
+                    'Unsupported payment provider',
+                );
+        }
+    }
     private getShippingFee(currency: Currency): number {
         const key =
             currency === Currency.NGN
@@ -412,10 +431,11 @@ export class OrdersService {
     }
     
     async createOrder(userId: string, dto: CreateOrderDto) {
-        const exchangeRate = await this.getExchangeRate(dto.currency);
-        const shippingCost = this.getShippingFee(dto.currency);
+        const currency = this.getProviderCurrency(dto.provider);
+        const exchangeRate = await this.getExchangeRate(currency);
+        const shippingCost = this.getShippingFee(currency);
 
-        return this.prisma.$transaction(
+        const result = await this.prisma.$transaction(
             async (tx) => {
                 const { cart, address } = await this.getCheckoutData(
                     userId,
@@ -458,7 +478,7 @@ export class OrdersService {
                 const orderItems = this.buildOrderItems(
                     cart.items,
                     exchangeRate,
-                    dto.currency,
+                    currency,
                 );
 
                 const totals = this.calculateOrderTotals(
@@ -474,9 +494,11 @@ export class OrdersService {
                     data: {
                         userId,
                         addressId: address.id,
+                        couponId,
                         orderNumber: this.generateOrderNumber(),
 
-                        currency: dto.currency,
+                        currency,
+                        provider: dto.provider,
                         subtotal: totals.subtotal,
                         shippingCost: totals.shippingCost,
                         discountAmount: totals.discountAmount,
@@ -527,6 +549,19 @@ export class OrdersService {
                 timeout: 20000,
             },
         );
+        this.dashboardEventsService.publish({
+        type: 'order.created',
+        data: {
+            orderId: result.order.id,
+            orderNumber: result.order.orderNumber,
+            status: result.order.status,
+            currency: result.order.currency,
+            amount: result.order.total.toString(),
+            timestamp: new Date().toISOString(),
+        },
+    });
+
+    return result;
     }
 
     // Get all orders belonging to a customer
@@ -644,9 +679,68 @@ export class OrdersService {
         }
     }
 
+    // Deduct purchased stock and release its reservation after successful payment.
+    async deductReservedStock(
+        tx: Prisma.TransactionClient,
+        orderItems: {
+            productId: string;
+            variantId: string | null;
+            quantity: number;
+        }[],
+    ) {
+        const sortedItems = [...orderItems].sort((a, b) => {
+            const aKey = a.variantId ?? a.productId;
+            const bKey = b.variantId ?? b.productId;
+
+            return aKey.localeCompare(bKey);
+        });
+
+        for (const item of sortedItems) {
+            const { productId, variantId, quantity } = item;
+
+            if (variantId) {
+                const deducted = await tx.$queryRaw<{ id: string }[]>`
+                    UPDATE "ProductVariant"
+                    SET
+                        "stock" = "stock" - ${quantity},
+                        "reservedStock" = "reservedStock" - ${quantity}
+                    WHERE id = ${variantId}
+                    AND "productId" = ${productId}
+                    AND "stock" >= ${quantity}
+                    AND "reservedStock" >= ${quantity}
+                    RETURNING id
+                `;
+
+                if (deducted.length === 0) {
+                    throw new StockDeductionError(
+                        `Unable to deduct reserved stock for variant ${variantId}`,
+                    );
+                }
+            } else {
+                const deducted = await tx.$queryRaw<{ id: string }[]>`
+                    UPDATE "Product"
+                    SET
+                        "stock" = "stock" - ${quantity},
+                        "reservedStock" = "reservedStock" - ${quantity}
+                    WHERE id = ${productId}
+                    AND "stock" IS NOT NULL
+                    AND "stock" >= ${quantity}
+                    AND "reservedStock" >= ${quantity}
+                    RETURNING id
+                `;
+
+                if (deducted.length === 0) {
+                    throw new StockDeductionError(
+                        `Unable to deduct reserved stock for product ${productId}`,
+                    );
+                }
+            }
+        }
+    }
+
     // Cancel a pending order and release its reserved stock
     async cancelOrder(userId: string, orderId: string) {
-        return this.prisma.$transaction(
+        const result = await this.prisma.$transaction(
             async (tx) => {
                 // Lock the order row to prevent concurrent cancellation/payment.
                 const lockedOrder = await tx.$queryRaw<{ id: string }[]>`
@@ -710,13 +804,26 @@ export class OrdersService {
                 timeout: 20000,
             },
         );
+        this.dashboardEventsService.publish({
+            type: 'order.cancelled',
+            data: {
+                orderId: result.order.id,
+                orderNumber: result.order.orderNumber,
+                status: result.order.status,
+                currency: result.order.currency,
+                amount: result.order.total.toString(),
+                timestamp: new Date().toISOString(),
+            },
+        });
+
+        return result;
     }
 
     // Automatically expire pending orders every minute
     @Cron(CronExpression.EVERY_MINUTE)
     async expirePendingOrders() {
         console.log('[Order Expiry] Cron job triggered:', new Date().toISOString());
-        await this.prisma.$transaction(
+        const expiredOrders = await this.prisma.$transaction(
             async (tx) => {
                 const expiredOrders = await tx.$queryRaw<{ id: string }[]>`
                     SELECT id
@@ -731,6 +838,13 @@ export class OrdersService {
                 console.log(
                     `[Order Expiry] Found ${expiredOrders.length} expired order(s).`,
                 );
+
+                const processedOrders: {
+                    id: string;
+                    orderNumber: string;
+                    currency: string;
+                    total: string;
+                }[] = [];
 
                 for (const expiredOrder of expiredOrders) {
                     const order = await tx.order.findUnique({
@@ -750,21 +864,42 @@ export class OrdersService {
 
                     await this.releaseStock(tx, order.items);
 
-                    await tx.order.update({
+                    const updatedOrder = await tx.order.update({
                         where: { id: order.id },
                         data: {
                             status: 'CANCELLED',
                             reservationReleasedAt: new Date(),
                         },
                     });
+                    processedOrders.push({
+                        id: updatedOrder.id,
+                        orderNumber: updatedOrder.orderNumber,
+                        currency: updatedOrder.currency,
+                        total: updatedOrder.total.toString(),
+                    });
                     console.log(`[Order Expiry] Order ${order.orderNumber} expired successfully.`);
                 }
+                return processedOrders;
             },
             {
                 maxWait: 10000,
                 timeout: 20000,
             },
         );
+        // Publish only after the transaction commits.
+        for (const order of expiredOrders) {
+            this.dashboardEventsService.publish({
+                type: 'order.expired',
+                data: {
+                    orderId: order.id,
+                    orderNumber: order.orderNumber,
+                    status: 'CANCELLED',
+                    currency: order.currency,
+                    amount: order.total,
+                    timestamp: new Date().toISOString(),
+                },
+            });
+        }
     }
     
 }

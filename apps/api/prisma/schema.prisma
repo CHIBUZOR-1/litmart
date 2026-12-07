@@ -40,6 +40,16 @@ enum PaymentStatus {
   FAILED
   REFUNDED
   CANCELLED
+  RECONCILIATION_REQUIRED
+}
+
+enum ReconciliationReason {
+  ORDER_EXPIRED
+  ORDER_CANCELLED
+  STOCK_RESERVATION_RELEASED
+  COUPON_LIMIT_REACHED
+  STOCK_DEDUCTION_FAILED
+  ORDER_NOT_PENDING
 }
 
 enum OrderStatus {
@@ -400,6 +410,7 @@ model Order {
   shippingStatus  ShippingStatus @default(PENDING)
 
   currency        Currency
+  provider PaymentProvider?
 
   subtotal        Decimal  @db.Decimal(12, 2)
   shippingCost    Decimal  @db.Decimal(12, 2) @default(0)
@@ -431,6 +442,8 @@ model Order {
 
   user     User     @relation(fields: [userId], references: [id], onDelete: Restrict)
   address  Address  @relation(fields: [addressId], references: [id], onDelete: Restrict)
+  couponId String?
+  coupon   Coupon? @relation(fields: [couponId], references: [id], onDelete: Restrict)
 
   items     OrderItem[]
   payments  Payment[]
@@ -491,6 +504,10 @@ model Payment {
   providerReference String?
   providerTransactionId String?
 
+  reconciliationReason ReconciliationReason?
+  reconciliationNotes  String?
+  reconciledAt         DateTime?
+
   paidAt            DateTime?
 
   metadata          Json?
@@ -503,7 +520,7 @@ model Payment {
 
   @@index([orderId])
   @@index([userId])
-  @@index([provider, providerReference])
+  @@unique([provider, providerReference])
 }
 
 // ─────────────────────────────────────────────
@@ -528,6 +545,7 @@ model Coupon {
   expiresAt     DateTime?
 
   isActive      Boolean    @default(true)
+  orders Order[]
 
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
@@ -578,7 +596,8 @@ model Review {
   product Product @relation(fields: [productId], references: [id], onDelete: Cascade)
 
   @@unique([userId, productId])
-  @@index([productId])
+  @@index([productId, isApproved])
+  @@index([userId])
 }
 
 // ─────────────────────────────────────────────

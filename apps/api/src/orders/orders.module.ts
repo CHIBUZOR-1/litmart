@@ -8,6 +8,7 @@ import { CouponModule } from '../coupon/coupon.module.js';
 @Module({
   imports: [AuthModule, ExchangeRatesModule, CouponModule],
   providers: [OrdersService],
-  controllers: [OrdersController]
+  controllers: [OrdersController],
+  exports: [OrdersService],
 })
 export class OrdersModule {}

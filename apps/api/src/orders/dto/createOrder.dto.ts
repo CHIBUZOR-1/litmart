@@ -6,7 +6,7 @@ import {
     MaxLength,
     MinLength,
 } from 'class-validator';
-import { Currency } from '../../generated/prisma/enums.js';
+import { Currency, PaymentProvider } from '../../generated/prisma/enums.js';
 
 export class CreateOrderDto {
     @IsUUID()
@@ -28,6 +28,6 @@ export class CreateOrderDto {
     @MaxLength(500)
     notes?: string;
 
-    @IsEnum(Currency)
-    currency: Currency;
+    @IsEnum(PaymentProvider)
+    provider: PaymentProvider;
 }
