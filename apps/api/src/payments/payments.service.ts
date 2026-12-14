@@ -1,6 +1,6 @@
 // src/payments/payments.service.ts
 import { HttpService } from '@nestjs/axios';
-import { BadGatewayException, BadRequestException, Injectable, NotFoundException, ServiceUnavailableException, UnauthorizedException } from '@nestjs/common';
+import { BadGatewayException, BadRequestException, Injectable, InternalServerErrorException, Logger, NotFoundException, ServiceUnavailableException, UnauthorizedException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { InitializePaymentDto } from './dto/initializePayment.dto.js';
@@ -11,6 +11,8 @@ import { PaymentProvider, ReconciliationReason } from '../generated/prisma/enums
 import { Prisma } from '../generated/prisma/client.js';
 import { StockDeductionError } from '../orders/errors/stock-deduction.error.js';
 import { DashboardEventsService } from '../dashboard-events/dashboard-events.service.js';
+import { FlutterwaveService, FlutterwaveVerifyResponse } from './providers/flutterwave.service.js';
+import { PayPalCaptureResponse, PayPalService } from './providers/paypal.service.js';
 
 type PaystackInitializeResponse = {
     status: boolean;
@@ -42,10 +44,25 @@ type PaystackVerifyResponse = {
     };
 };
 
+type VerifiedPaymentTransaction = {
+    id: string | number;
+    reference: string;
+    amount: number;
+    currency: string;
+    status: string;
+    metadata: {
+        paymentId?: string;
+        orderId?: string;
+    } | null;
+    paidAt: string | null;
+};
+
 @Injectable()
 export class PaymentsService {
     private readonly paystackSecretKey: string;
     private readonly paystackBaseUrl: string;
+    private readonly flutterwaveWebhookSecret: string;
+    private readonly logger = new Logger(PaymentsService.name);
 
     constructor(
         private readonly configService: ConfigService,
@@ -53,12 +70,19 @@ export class PaymentsService {
         private readonly prisma: PrismaService,
         private readonly ordersService: OrdersService,
         private readonly dashboardEventsService: DashboardEventsService,
+        private readonly flutterwaveService: FlutterwaveService,
+        private readonly paypalService: PayPalService,
     ) {
         this.paystackSecretKey =
             this.configService.getOrThrow<string>('PAYSTACK_SECRET_KEY');
 
         this.paystackBaseUrl =
             this.configService.getOrThrow<string>('PAYSTACK_BASE_URL');
+
+        this.flutterwaveWebhookSecret =
+            this.configService.getOrThrow<string>(
+                'FLUTTERWAVE_WEBHOOK_SECRET',
+            );
     }
 
     private verifyPaystackSignature(
@@ -87,6 +111,15 @@ export class PaymentsService {
         return crypto.timingSafeEqual(
             receivedBuffer,
             expectedBuffer,
+        );
+    }
+
+    private verifyFlutterwaveSignature(
+        signature: string | undefined,
+    ): boolean {
+        return (
+            !!signature &&
+            signature === this.flutterwaveWebhookSecret
         );
     }
 
@@ -159,8 +192,9 @@ export class PaymentsService {
         }
 
         // Independently verify the transaction with Paystack.
-        const transaction =
-            await this.verifyPaystackTransaction(reference);
+        const transaction = this.normalizePaystackTransaction(
+            await this.verifyPaystackTransaction(reference),
+        );
 
         // Validate the transaction against our payment record.
         if (
@@ -190,23 +224,115 @@ export class PaymentsService {
         );
     }
 
+    async handleFlutterwaveWebhook(
+        signature: string | undefined,
+        payload: Record<string, unknown>,
+    ) {
+        // Verify that the request genuinely came from Flutterwave.
+        const isValid = this.verifyFlutterwaveSignature(signature);
+
+        if (!isValid) {
+            throw new UnauthorizedException(
+                'Invalid Flutterwave webhook signature',
+            );
+        }
+
+        // We only process completed charge events.
+        if (payload.event !== 'charge.completed') {
+            return {
+                message: 'Webhook event acknowledged',
+            };
+        }
+
+        const data = payload.data as
+            | {
+                id?: string | number;
+                tx_ref?: string;
+            }
+            | undefined;
+
+        if (!data?.id || !data.tx_ref) {
+            throw new BadRequestException(
+                'Transaction ID or payment reference missing from webhook payload',
+            );
+        }
+
+        const reference = data.tx_ref;
+
+        // Find the corresponding Litmart payment.
+        const payment = await this.prisma.payment.findFirst({
+            where: {
+                provider: PaymentProvider.FLUTTERWAVE,
+                providerReference: reference,
+            },
+        });
+
+        if (!payment) {
+            return {
+                message: 'Webhook event acknowledged',
+            };
+        }
+
+        if (payment.status === 'SUCCESS') {
+            return {
+                message: 'Payment has already been confirmed',
+                reference,
+                status: payment.status,
+            };
+        }
+
+        // Independently verify the transaction with Flutterwave.
+        const transaction = this.normalizeFlutterwaveTransaction(
+            await this.flutterwaveService.verifyTransaction(
+                String(data.id),
+            ),
+        );
+
+        // Validate the transaction against our payment record.
+        if (
+            transaction.reference !== payment.providerReference ||
+            transaction.amount !== Math.round(Number(payment.amount) * 100) ||
+            transaction.currency !== payment.currency ||
+            transaction.metadata?.paymentId !== payment.id ||
+            transaction.metadata?.orderId !== payment.orderId
+        ) {
+            throw new BadRequestException(
+                'Flutterwave transaction details do not match our records',
+            );
+        }
+
+        if (transaction.status !== 'success') {
+            return {
+                message: 'Payment has not been completed',
+                reference,
+                status: transaction.status,
+            };
+        }
+
+        // Reuse the same idempotent confirmation logic as frontend verification.
+        return this.confirmSuccessfulPayment(
+            payment.id,
+            transaction,
+        );
+    }
+
     private async markPaymentForReconciliation(
         tx: Prisma.TransactionClient,
         paymentId: string,
         reason: ReconciliationReason,
-        transaction: PaystackVerifyResponse['data'],
+        transaction: VerifiedPaymentTransaction,
     ) {
         const updatedPayment = await tx.payment.update({
             where: { id: paymentId },
             data: {
                 status: 'RECONCILIATION_REQUIRED',
                 providerTransactionId: String(transaction.id),
-                paidAt: transaction.paid_at
-                    ? new Date(transaction.paid_at)
+                paidAt: transaction.paidAt
+                    ? new Date(transaction.paidAt)
                     : new Date(),
-                reconciliationReason: reason,
                 reconciliationNotes:
-                    'Paystack confirmed payment, but automatic order fulfilment was not possible.',
+                    'The payment provider confirmed payment, but automatic order fulfilment was not possible.',
+                reconciliationReason: reason,
             },
             select: {
                 providerReference: true,
@@ -244,9 +370,26 @@ export class PaymentsService {
             throw new NotFoundException('Order not found');
         }
 
-        if (order.provider !== PaymentProvider.PAYSTACK) {
+        if ( order.provider !== PaymentProvider.PAYSTACK && order.provider !== PaymentProvider.FLUTTERWAVE && order.provider !== PaymentProvider.PAYPAL ) {
             throw new BadRequestException(
-                'This order was not created for Paystack payments',
+                'This payment provider is not currently supported',
+            );
+        }
+        if (
+            order.provider === PaymentProvider.FLUTTERWAVE &&
+            order.currency !== 'NGN'
+        ) {
+            throw new BadRequestException(
+                'Flutterwave payments are only supported in NGN',
+            );
+        }
+
+        if (
+            order.provider === PaymentProvider.PAYPAL &&
+            order.currency !== 'USD'
+        ) {
+            throw new BadRequestException(
+                'PayPal payments are only supported in USD',
             );
         }
 
@@ -294,12 +437,28 @@ export class PaymentsService {
                 );
             }
 
-            if (currentOrder.provider !== PaymentProvider.PAYSTACK) {
+            if (currentOrder.provider !== PaymentProvider.PAYSTACK && currentOrder.provider !== PaymentProvider.FLUTTERWAVE && currentOrder.provider !== PaymentProvider.PAYPAL) {
                 throw new BadRequestException(
-                    'This order was not created for Paystack payments',
+                    'This payment provider is not currently supported',
+                );
+            }
+            if (
+                currentOrder.provider === PaymentProvider.FLUTTERWAVE &&
+                currentOrder.currency !== 'NGN'
+            ) {
+                throw new BadRequestException(
+                    'Flutterwave payments are only supported in NGN',
                 );
             }
 
+            if (
+                currentOrder.provider === PaymentProvider.PAYPAL &&
+                currentOrder.currency !== 'USD'
+            ) {
+                throw new BadRequestException(
+                    'PayPal payments are only supported in USD',
+                );
+            }
             if (
                 currentOrder.reservationReleasedAt ||
                 (currentOrder.expiresAt &&
@@ -341,6 +500,54 @@ export class PaymentsService {
         });
 
         try {
+            if (!payment.providerReference) {
+                throw new BadRequestException(
+                    'Payment reference could not be generated',
+                );
+            }
+            if (payment.provider === PaymentProvider.FLUTTERWAVE) {
+                const checkoutUrl = await this.flutterwaveService.initializeCheckout({
+                    reference: payment.providerReference,
+                    amount: Number(payment.amount),
+                    currency: payment.currency,
+                    email: order.user.email,
+                    redirectUrl: this.configService.getOrThrow<string>(
+                        'PAYMENT_CALLBACK_URL',
+                    ),
+                    orderId: order.id,
+                    paymentId: payment.id,
+                });
+
+                return {
+                    message: 'Payment initialized successfully',
+                    checkoutUrl,
+                    reference: payment.providerReference,
+                };
+            }
+
+            if (payment.provider === PaymentProvider.PAYPAL) {
+                const { paypalOrderId, approvalUrl } =
+                    await this.paypalService.createOrder(
+                        payment.providerReference,
+                        Number(payment.amount),
+                        order.id,
+                        payment.id,
+                    );
+                
+                await this.prisma.payment.update({
+                    where: { id: payment.id },
+                    data: {
+                        providerTransactionId: paypalOrderId,
+                    },
+                });
+
+                return {
+                    message: 'Payment initialized successfully',
+                    checkoutUrl: approvalUrl,
+                    reference: payment.providerReference,
+                    transactionId: paypalOrderId,
+                };
+            }
             const response = await this.httpService.axiosRef.post<PaystackInitializeResponse>(
                 `${this.paystackBaseUrl}/transaction/initialize`,
                 {
@@ -385,6 +592,12 @@ export class PaymentsService {
             if (error instanceof BadRequestException) {
                 throw error;
             }
+            const providerName =
+                payment.provider === PaymentProvider.FLUTTERWAVE
+                    ? 'Flutterwave'
+                    : payment.provider === PaymentProvider.PAYPAL
+                        ? 'PayPal'
+                        : 'Paystack';
             if (error instanceof AxiosError && error.response) {
                 const statusCode = error.response.status;
 
@@ -401,7 +614,7 @@ export class PaymentsService {
 
                     throw new BadRequestException(
                         error.response.data?.message ??
-                            'Paystack rejected the payment initialization request',
+                            `${providerName} rejected the payment initialization request`,
                     );
                 }
             }
@@ -409,7 +622,7 @@ export class PaymentsService {
             // Network errors and timeouts have an uncertain outcome.
             // Keep the payment pending for reconciliation.
             throw new BadRequestException(
-                'Payment initialization could not be confirmed. Please check your payment status before retrying.',
+                `${providerName} payment initialization could not be confirmed. Please check your payment status before retrying.`,
             );
         }
         
@@ -467,10 +680,9 @@ export class PaymentsService {
         }
     }
 
-    async verifyPayment(userId: string, reference: string) {
+    async verifyPayment(userId: string, reference: string, transactionId?: string,) {
         const payment = await this.prisma.payment.findFirst({
             where: {
-                provider: 'PAYSTACK',
                 providerReference: reference,
                 userId,
             },
@@ -478,6 +690,28 @@ export class PaymentsService {
 
         if (!payment) {
             throw new NotFoundException('Payment not found');
+        }
+
+        if (payment.status === 'SUCCESS') {
+            return {
+                message: 'Payment has already been verified',
+                reference: payment.providerReference,
+                status: payment.status,
+            };
+        }
+
+        if (payment.status === 'RECONCILIATION_REQUIRED') {
+            return {
+                message: 'Payment requires reconciliation',
+                reference: payment.providerReference,
+                status: payment.status,
+            };
+        }
+
+        if ( (payment.provider === PaymentProvider.FLUTTERWAVE || payment.provider === PaymentProvider.PAYPAL) && !transactionId ) {
+            throw new BadRequestException(
+                `${payment.provider === PaymentProvider.FLUTTERWAVE ? 'Flutterwave transaction ID' : 'PayPal order ID'} is required for verification`,
+            );
         }
         const order = await this.prisma.order.findUnique({
             where: {
@@ -499,7 +733,67 @@ export class PaymentsService {
         }
 
         // Ask Paystack for the transaction's actual status.
-        const transaction = await this.verifyPaystackTransaction(reference);
+        let transaction: VerifiedPaymentTransaction;
+
+        if (payment.provider === PaymentProvider.FLUTTERWAVE) {
+            transaction = this.normalizeFlutterwaveTransaction(
+                await this.flutterwaveService.verifyTransaction(transactionId!),
+            );
+        } else if (payment.provider === PaymentProvider.PAYPAL) {
+            let captureResponse: PayPalCaptureResponse;
+
+            if (payment.status === 'PROCESSING') {
+                // A previous capture attempt may have completed despite a timeout.
+                captureResponse = await this.paypalService.getOrderDetails(
+                    transactionId!,
+                );
+            } else {
+                await this.preparePayPalCapture(payment.id);
+
+                try {
+                    captureResponse = await this.paypalService.captureOrder(
+                        transactionId!,
+                    );
+                } catch {
+                    this.logger.warn(
+                        `PayPal capture failed or timed out. Checking existing order: ${transactionId}`,
+                    );
+
+                    captureResponse = await this.paypalService.getOrderDetails(
+                        transactionId!,
+                    );
+                }
+            }
+
+            if (captureResponse.id !== transactionId) {
+                throw new BadRequestException(
+                    'PayPal order ID does not match',
+                );
+            }
+            // The buyer has not completed the required PayPal action.
+            if (captureResponse.status === 'PAYER_ACTION_REQUIRED') {
+                await this.prisma.payment.updateMany({
+                    where: {
+                        id: payment.id,
+                        status: 'PROCESSING',
+                    },
+                    data: {
+                        status: 'PENDING',
+                    },
+                });
+                return {
+                    message: 'PayPal payment is awaiting buyer action',
+                    reference: payment.providerReference,
+                    status: 'pending',
+                };
+            }
+
+            transaction = this.normalizePayPalTransaction(captureResponse);
+        } else {
+            transaction = this.normalizePaystackTransaction(
+                await this.verifyPaystackTransaction(reference),
+            );
+        }
 
         // Confirm that Paystack returned the expected transaction.
         if (transaction.reference !== payment.providerReference) {
@@ -508,10 +802,7 @@ export class PaymentsService {
             );
         }
 
-        if (
-            transaction.amount !==
-            Math.round(Number(payment.amount) * 100)
-        ) {
+        if ( transaction.amount !== Math.round(Number(payment.amount) * 100) ) {
             throw new BadRequestException(
                 'Payment amount does not match the order amount',
             );
@@ -523,10 +814,7 @@ export class PaymentsService {
             );
         }
 
-        if (
-            transaction.metadata?.paymentId !== payment.id ||
-            transaction.metadata?.orderId !== payment.orderId
-        ) {
+        if ( transaction.metadata?.paymentId !== payment.id || transaction.metadata?.orderId !== payment.orderId ) {
             throw new BadRequestException(
                 'Payment metadata does not match our records',
             );
@@ -534,13 +822,21 @@ export class PaymentsService {
 
         if (transaction.status !== 'success') {
             if (
-                ['failed', 'abandoned'].includes(transaction.status) &&
-                payment.status === 'PENDING'
+                (
+                    payment.provider === PaymentProvider.FLUTTERWAVE
+                        ? ['failed']
+                        : payment.provider === PaymentProvider.PAYPAL
+                            ? ['failed', 'declined']
+                            : ['failed', 'abandoned']
+                ).includes(transaction.status) && payment.status === 'PENDING'
             ) {
                 const failedPayment = await this.prisma.payment.updateMany({
                     where: {
                         id: payment.id,
-                        status: 'PENDING',
+                        status:
+                            payment.provider === PaymentProvider.PAYPAL
+                                ? 'PROCESSING'
+                                : 'PENDING',
                     },
                     data: {
                         status: 'FAILED',
@@ -580,7 +876,7 @@ export class PaymentsService {
 
     private async confirmSuccessfulPayment(
         paymentId: string,
-        transaction: PaystackVerifyResponse['data'],
+        transaction: VerifiedPaymentTransaction,
     ) {
         const payment = await this.prisma.payment.findUnique({
             where: { id: paymentId },
@@ -664,7 +960,15 @@ export class PaymentsService {
                     };
                 }
     
-                if ( currentPayment.status !== 'PENDING' && currentPayment.status !== 'FAILED' ) {
+                const isEligibleForConfirmation =
+                    currentPayment.status === 'PENDING' ||
+                    currentPayment.status === 'FAILED' ||
+                    (
+                        currentPayment.provider === PaymentProvider.PAYPAL &&
+                        currentPayment.status === 'PROCESSING'
+                    );
+
+                if (!isEligibleForConfirmation) {
                     throw new BadRequestException(
                         'This payment is no longer eligible for confirmation',
                     );
@@ -839,6 +1143,7 @@ export class PaymentsService {
                     select: {
                         id: true,
                         providerReference: true,
+                        provider: true,
                         status: true,
                     },
                 });
@@ -855,7 +1160,15 @@ export class PaymentsService {
                     };
                 }
 
-                if ( payment.status !== 'PENDING' && payment.status !== 'FAILED' ) {
+                const isEligibleForReconciliation =
+                    payment.status === 'PENDING' ||
+                    payment.status === 'FAILED' ||
+                    (
+                        payment.provider === PaymentProvider.PAYPAL &&
+                        payment.status === 'PROCESSING'
+                    );
+
+                if (!isEligibleForReconciliation) {
                     throw new BadRequestException(
                         'Payment is no longer eligible for reconciliation',
                     );
@@ -887,10 +1200,91 @@ export class PaymentsService {
         }
     }
 
+    private normalizePaystackTransaction(
+        transaction: PaystackVerifyResponse['data'],
+    ): VerifiedPaymentTransaction {
+        return {
+            id: transaction.id,
+            reference: transaction.reference,
+            amount: transaction.amount,
+            currency: transaction.currency,
+            status: transaction.status,
+            metadata: transaction.metadata
+                ? {
+                    paymentId: transaction.metadata.paymentId,
+                    orderId: transaction.metadata.orderId,
+                }
+                : null,
+            paidAt: transaction.paid_at ?? null,
+        };
+    }
+
+    private normalizeFlutterwaveTransaction(
+        transaction: FlutterwaveVerifyResponse['data'],
+    ): VerifiedPaymentTransaction {
+        return {
+            id: transaction.id,
+            reference: transaction.tx_ref,
+            amount: Math.round(transaction.amount * 100),
+            currency: transaction.currency,
+            status:
+                transaction.status === 'successful'
+                    ? 'success'
+                    : transaction.status,
+            metadata: transaction.meta
+                ? {
+                    paymentId: transaction.meta.paymentId,
+                    orderId: transaction.meta.orderId,
+                }
+                : null,
+            paidAt: null,
+        };
+    }
+
+    private normalizePayPalTransaction(
+        response: PayPalCaptureResponse,
+    ): VerifiedPaymentTransaction {
+        const purchaseUnit = response.purchase_units?.[0];
+        const capture = purchaseUnit?.payments?.captures?.[0];
+
+        if (!purchaseUnit || !capture) {
+            throw new BadRequestException(
+                'PayPal capture details were not returned',
+            );
+        }
+
+        if (
+            !capture.id ||
+            !capture.amount?.value ||
+            !capture.amount?.currency_code
+        ) {
+            throw new BadRequestException(
+                'PayPal capture details are incomplete',
+            );
+        }
+
+        return {
+            id: capture.id,
+            reference: purchaseUnit.invoice_id ?? capture.invoice_id ?? '',
+            amount: Math.round(Number(capture.amount.value) * 100),
+            currency: capture.amount.currency_code,
+            status:
+                capture.status === 'COMPLETED'
+                    ? 'success'
+                    : capture.status === 'PENDING'
+                        ? 'pending'
+                        : capture.status.toLowerCase(),
+            metadata: {
+                paymentId: capture.custom_id ?? purchaseUnit.custom_id,
+                orderId: purchaseUnit.reference_id,
+            },
+            paidAt: capture.update_time ?? capture.create_time ?? null,
+        };
+    }
+
     async getPaymentStatus(userId: string, reference: string) {
         const payment = await this.prisma.payment.findFirst({
             where: {
-                provider: 'PAYSTACK',
                 providerReference: reference,
                 userId,
             },
@@ -914,5 +1308,80 @@ export class PaymentsService {
             message: 'Payment status retrieved successfully',
             payment,
         };
+    }
+
+    private async preparePayPalCapture(paymentId: string) {
+        return this.prisma.$transaction(async (tx) => {
+            // Lock the order first, matching the lock order used by the expiry scheduler.
+            const paymentRecord = await tx.payment.findUnique({
+                where: { id: paymentId },
+                select: { orderId: true },
+            });
+
+            if (!paymentRecord) {
+                throw new NotFoundException('Payment not found');
+            }
+
+            await tx.$queryRaw`
+                SELECT id
+                FROM "Order"
+                WHERE id = ${paymentRecord.orderId}
+                FOR UPDATE
+            `;
+
+            // Lock the payment after locking its order.
+            await tx.$queryRaw`
+                SELECT id
+                FROM "Payment"
+                WHERE id = ${paymentId}
+                FOR UPDATE
+            `;
+
+            const payment = await tx.payment.findUnique({
+                where: { id: paymentId },
+            });
+
+            if (!payment) {
+                throw new NotFoundException('Payment not found');
+            }
+
+            const order = await tx.order.findUnique({
+                where: { id: payment.orderId },
+                select: {
+                    status: true,
+                    expiresAt: true,
+                    reservationReleasedAt: true,
+                },
+            });
+
+            if (!order) {
+                throw new NotFoundException('Order not found');
+            }
+
+            if (payment.status !== 'PENDING') {
+                throw new BadRequestException(
+                    'Payment is not available for processing',
+                );
+            }
+
+            if (
+                order.status !== 'PENDING' ||
+                order.reservationReleasedAt !== null ||
+                (order.expiresAt !== null && order.expiresAt <= new Date())
+            ) {
+                throw new BadRequestException(
+                    'Order is no longer eligible for payment',
+                );
+            }
+
+            return tx.payment.update({
+                where: { id: paymentId },
+                data: { status: 'PROCESSING' },
+            });
+        });
+    }
+
+    async testPayPalConnection() {
+        return this.paypalService.testConnection();
     }
 }

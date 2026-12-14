@@ -19,6 +19,7 @@ import { ExchangeRatesModule } from './exchange-rates/exchange-rates.module.js';
 import { ScheduleModule } from '@nestjs/schedule';
 import { DashboardEventsModule } from './dashboard-events/dashboard-events.module.js';
 import { DashboardModule } from './dashboard/dashboard.module.js';
+import { RecentlyViewedModule } from './recently-viewed/recently-viewed.module.js';
 
 @Module({
   imports: [ ConfigModule.forRoot({
@@ -40,7 +41,7 @@ import { DashboardModule } from './dashboard/dashboard.module.js';
     CouponModule, 
     ExchangeRatesModule, 
     DashboardEventsModule, 
-    DashboardModule
+    DashboardModule, RecentlyViewedModule
   ],
 })
 export class AppModule {}

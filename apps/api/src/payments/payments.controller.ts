@@ -32,10 +32,7 @@ export class PaymentsController {
         @Req() req: AuthenticatedRequest,
         @Body() dto: VerifyPaymentDto,
     ) {
-        return this.paymentsService.verifyPayment(
-            req.user.sub,
-            dto.reference,
-        );
+        return this.paymentsService.verifyPayment( req.user.sub, dto.reference, dto.transactionId, );
     }
 
     @Get(':reference/status')
@@ -60,5 +57,23 @@ export class PaymentsController {
             req.rawBody,
             signature,
         );
+    }
+
+    @Post('flutterwave/webhook')
+    @Public()
+    @HttpCode(HttpStatus.OK)
+    async handleFlutterwaveWebhook(
+        @Headers('verif-hash') signature: string,
+        @Body() payload: Record<string, unknown>,
+    ) {
+        return this.paymentsService.handleFlutterwaveWebhook(
+            signature,
+            payload,
+        );
+    }
+
+    @Get('paypal/test-connection')
+    async testPayPalConnection() {
+       return this.paymentsService.testPayPalConnection();
     }
 }

@@ -5,6 +5,8 @@ import { PaymentsController } from './payments.controller.js';
 import { AuthModule } from '../auth/auth.module.js';
 import { HttpModule } from '@nestjs/axios';
 import { OrdersModule } from '../orders/orders.module.js';
+import { FlutterwaveService } from './providers/flutterwave.service.js';
+import { PayPalService } from './providers/paypal.service.js';
 
 @Module({
   imports: [
@@ -15,7 +17,7 @@ import { OrdersModule } from '../orders/orders.module.js';
         maxRedirects: 0,
     }),
   ],
-  providers: [PaymentsService],
+  providers: [PaymentsService, FlutterwaveService, PayPalService],
   controllers: [PaymentsController]
 })
 export class PaymentsModule {}

@@ -832,6 +832,12 @@ export class OrdersService {
                     AND "expiresAt" IS NOT NULL
                     AND "expiresAt" <= NOW()
                     AND "reservationReleasedAt" IS NULL
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM "Payment" p
+                        WHERE p."orderId" = "Order".id
+                        AND p.status = 'PROCESSING'
+                    )
                     ORDER BY "expiresAt" ASC
                     FOR UPDATE SKIP LOCKED
                 `;
@@ -861,6 +867,17 @@ export class OrdersService {
                     });
 
                     if (!order) continue;
+                    const processingPayment = await tx.payment.findFirst({
+                        where: {
+                            orderId: order.id,
+                            status: 'PROCESSING',
+                        },
+                        select: {
+                            id: true,
+                        },
+                    });
+
+                    if (processingPayment) continue;
 
                     await this.releaseStock(tx, order.items);
 
@@ -869,6 +886,16 @@ export class OrdersService {
                         data: {
                             status: 'CANCELLED',
                             reservationReleasedAt: new Date(),
+                        },
+                    });
+
+                    await tx.payment.updateMany({
+                        where: {
+                            orderId: order.id,
+                            status: 'PENDING',
+                        },
+                        data: {
+                            status: 'CANCELLED',
                         },
                     });
                     processedOrders.push({

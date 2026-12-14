@@ -5,6 +5,7 @@ import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import { Reflector } from '@nestjs/core';
 import { IS_PUBLIC_KEY } from '../decorators/public.decorator.js';
+import { PrismaService } from '../../prisma/prisma.service.js';
 
 type AccessTokenPayload = {
   sub: string;
@@ -18,7 +19,7 @@ type AuthenticatedRequest = Request & {
 
 @Injectable()
 export class AccessGuard implements CanActivate {
-  constructor( private readonly jwt: JwtService, private readonly config: ConfigService, private readonly reflector: Reflector, ) {}
+  constructor( private readonly jwt: JwtService, private readonly config: ConfigService, private readonly reflector: Reflector, private readonly prisma: PrismaService, ) {}
   async canActivate(context: ExecutionContext,): Promise<boolean> {
     const request = context.switchToHttp().getRequest<AuthenticatedRequest>();
     const isPublic = this.reflector.getAllAndOverride<boolean>(
@@ -46,9 +47,21 @@ export class AccessGuard implements CanActivate {
       if (typeof payload.sub !== 'string' || !payload.sub || typeof payload.role !== 'string' || !payload.role ) {
         throw new UnauthorizedException('Invalid access token');
       }
+      const user = await this.prisma.user.findUnique({
+          where: { id: payload.sub },
+          select: {
+              id: true,
+              role: true,
+              isActive: true,
+          },
+      });
+
+      if (!user || !user.isActive) {
+          throw new UnauthorizedException('Account is inactive or no longer exists');
+      }
       request.user = {
-        sub: payload.sub,
-        role: payload.role,
+          sub: user.id,
+          role: user.role,
       };
 
       return true;
